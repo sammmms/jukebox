@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.16.0] - 2026-12-22
+
+### Added
+- **Atomic Supabase Queue & Activity Logs (`supabase_opsi2.sql`):**
+  - Separated `jukebox_queue` and `jukebox_logs` from the monolithic `jukebox_rooms.data` JSON blob with PostgreSQL advisory-lock RPCs (`jukebox_enqueue_item`, `jukebox_pop_next_track`, `jukebox_toggle_upvote`, `jukebox_reorder_queue`) to eliminate serverless overwrite race conditions and double-skips.
+- **Supabase Realtime Sync (`GET /api/config` + frontend):**
+  - Switched Vercel Serverless real-time updates from SSE (`/api/events`) to Supabase Realtime (`postgres_changes` with read-only `anon` RLS policies) for instant cross-device sync.
+- **SponsorBlock & Enhanced LRC Karaoke (inspired by `ytm-rs`):**
+  - Auto-skip `music_offtopic` non-music MV segments via SponsorBlock API on Host playback.
+  - Added `<mm:ss.xx>` Enhanced LRC word-by-word timestamp parsing in `parseLrc()` and progressive word highlighting in the lyrics UI.
+
+### Fixed
+- Recorded `skip` and all room activity logs *before* persistence and fixed `appendActivity` room argument mismatches so activity logs always persist and display the skipped song title.
+- Updated `toggleUpvote` in `roomManager.js` to keep in-memory `partyQueue` vote sorting in sync immediately.
+
+---
+
 ## [2.15.1] - 2026-11-24
 
 ### Fixed
