@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.16.1] - 2026-12-22
+
+### Fixed
+- **Prevent `currentSong` Revert After Skip:** Replaced whole-blob `persistRoom()` calls on `POST /api/player/sync`, `POST /api/device/presence`, `POST /api/device/leave`, `POST /api/host/heartbeat`, `POST /api/host/claim`, `POST /api/host/takeover-respond`, `POST /api/host/release`, and `POST /api/control/volume` with atomic PostgreSQL RPCs (`jukebox_sync_player` guarded by `videoId`, and `jukebox_patch_room_data` partial JSONB merge) so stale Lambdas can never revert `currentSong` back to the skipped track.
+
+---
+
 ## [2.16.0] - 2026-12-22
 
 ### Added

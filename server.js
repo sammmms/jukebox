@@ -33,7 +33,7 @@ const qrcode = require('qrcode-terminal');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const APP_VERSION = '2.16.0';
+const APP_VERSION = '2.16.1';
 
 let pinyinLib = null;
 try { pinyinLib = require('pinyin-pro'); } catch (e) {}
@@ -1688,7 +1688,10 @@ app.post('/api/room/presence', async (req, res) => {
     return res.status(404).json({ error: 'Room not found' });
   }
   const result = req.room.registerDevicePresence(deviceId, name, email, mode || 'check');
-  await roomManager.persistRoom(req.room, { safeMergeQueue: true });
+  await roomManager.patchRoomFields(req.room, {
+    activeDevices: req.room.toJSON().activeDevices,
+    lastActive: req.room.lastActive
+  });
   res.json(result);
 });
 
@@ -1714,7 +1717,10 @@ app.post('/api/room/leave', express.text({ type: '*/*' }), async (req, res) => {
   }
   if (targetRoom && deviceId) {
     targetRoom.removeDevice(deviceId);
-    await roomManager.persistRoom(targetRoom, { safeMergeQueue: true });
+    await roomManager.patchRoomFields(targetRoom, {
+      activeDevices: targetRoom.toJSON().activeDevices,
+      lastActive: targetRoom.lastActive
+    });
   }
   res.json({ success: true });
 });
@@ -1802,8 +1808,12 @@ app.post(['/api/host/claim', '/api/host/takeover/request'], async (req, res) => 
       lastHeartbeat: Date.now()
     };
     room.knownDJs.add(cleanName);
-    room.addActivity(cleanName, 'host_claimed', prevHost && prevHost !== cleanName ? `mengambil alih kursi Host dari ${prevHost}` : 'menjadi Host Party malam ini 👑');
-    await roomManager.persistRoom(room, { safeMergeQueue: true });
+    await roomManager.appendActivity(room, cleanName, 'host_claimed', prevHost && prevHost !== cleanName ? `mengambil alih kursi Host dari ${prevHost}` : 'menjadi Host Party malam ini 👑');
+    await roomManager.patchRoomFields(room, {
+      partyHost: room.partyHost,
+      pendingTakeover: room.pendingTakeover,
+      knownDJs: Array.from(room.knownDJs)
+    });
     room.broadcastUpdate(dynamicPublicUrl);
     return res.json({ success: true, partyHost: room.getPartyHostInfo(), token: hostToken });
   }
@@ -1862,8 +1872,12 @@ app.post('/api/host/takeover/respond', async (req, res) => {
       lastHeartbeat: Date.now()
     };
     room.knownDJs.add(reqUser);
-    room.addActivity(curHost, 'takeover_approved', `menyetujui pemindahan kursi Host ke ${reqUser} 👑`);
-    await roomManager.persistRoom(room, { safeMergeQueue: true });
+    await roomManager.appendActivity(room, curHost, 'takeover_approved', `menyetujui pemindahan kursi Host ke ${reqUser} 👑`);
+    await roomManager.patchRoomFields(room, {
+      partyHost: room.partyHost,
+      pendingTakeover: room.pendingTakeover,
+      knownDJs: Array.from(room.knownDJs)
+    });
     room.broadcastUpdate(dynamicPublicUrl);
     return res.json({ success: true, approved: true, partyHost: room.getPartyHostInfo() });
   } else {
@@ -1899,7 +1913,10 @@ app.post('/api/host/heartbeat', async (req, res) => {
     const now = Date.now();
     if (!room._lastHeartbeatPersist || (now - room._lastHeartbeatPersist > 60000)) {
       room._lastHeartbeatPersist = now;
-      await roomManager.persistRoom(room, { safeMergeQueue: true });
+      await roomManager.patchRoomFields(room, {
+        partyHost: room.partyHost,
+        lastActive: room.lastActive
+      });
     }
     return res.json({ success: true, partyHost: room.getPartyHostInfo() });
   }
@@ -1931,8 +1948,11 @@ app.post('/api/host/release', async (req, res) => {
     const oldHost = room.partyHost.name;
     room.partyHost = { name: null, token: null, claimedAt: null, lastHeartbeat: null };
     room.pendingTakeover = null;
-    room.addActivity(oldHost, 'host_released', 'melepas kursi Host. Status sekarang VACANT ⚠️');
-    await roomManager.persistRoom(room, { safeMergeQueue: true });
+    await roomManager.appendActivity(room, oldHost, 'host_released', 'melepas kursi Host. Status sekarang VACANT ⚠️');
+    await roomManager.patchRoomFields(room, {
+      partyHost: room.partyHost,
+      pendingTakeover: room.pendingTakeover
+    });
     room.broadcastUpdate(dynamicPublicUrl);
     return res.json({ success: true, partyHost: room.getPartyHostInfo() });
   }
@@ -2631,7 +2651,10 @@ app.post('/api/control/volume', async (req, res) => {
     lastVolumeActivityLogTime = now;
     await roomManager.appendActivity(req.room, user || 'Host', 'volume', `set volume to ${vol}%`);
   }
-  await roomManager.persistRoom(req.room, { safeMergeQueue: true });
+  await roomManager.patchRoomFields(req.room, {
+    currentVolume: req.room.currentVolume,
+    isMuted: req.room.isMuted
+  });
 
   // Immediate ACK to client with updated volume
   res.json({ success: true, volume: vol });
@@ -2679,7 +2702,7 @@ app.post('/api/player/sync', async (req, res) => {
     // Throttle remote database persist to at most once every 10s to avoid high write traffic
     if (!room._lastSyncPersist || (Date.now() - room._lastSyncPersist > 10000)) {
       room._lastSyncPersist = Date.now();
-      await roomManager.persistRoom(room, { safeMergeQueue: true });
+      await roomManager.syncPlayer(room, videoId, room.playbackTracker.elapsed, room.currentSong.startedAt, room.currentSong.songDuration);
     }
   }
   res.json({ success: true });

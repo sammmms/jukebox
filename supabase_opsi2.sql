@@ -222,6 +222,59 @@ BEGIN
 END;
 $$;
 
+-- 6b. Atomic Player Sync RPC (only updates elapsed/startedAt/duration if videoId still matches)
+CREATE OR REPLACE FUNCTION public.jukebox_sync_player(
+  p_room_id TEXT,
+  p_video_id TEXT,
+  p_elapsed DOUBLE PRECISION,
+  p_started_at BIGINT,
+  p_duration INTEGER
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+  UPDATE public.jukebox_rooms
+     SET data = jsonb_set(
+           jsonb_set(
+             jsonb_set(
+               data,
+               '{currentSong,elapsedSeconds}',
+               to_jsonb(p_elapsed)
+             ),
+             '{currentSong,startedAt}',
+             to_jsonb(p_started_at)
+           ),
+           '{currentSong,songDuration}',
+           CASE
+             WHEN p_duration > 0 THEN to_jsonb(p_duration)
+             ELSE COALESCE(data->'currentSong'->'songDuration', '215'::jsonb)
+           END
+         ),
+         updated_at = now()
+   WHERE id = p_room_id
+     AND data->'currentSong'->>'videoId' = p_video_id;
+END;
+$$;
+
+-- 6c. Atomic Partial Room Patch RPC (prevents heartbeat/presence/volume from overwriting currentSong)
+CREATE OR REPLACE FUNCTION public.jukebox_patch_room_data(
+  p_room_id TEXT,
+  p_patch JSONB
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+  UPDATE public.jukebox_rooms
+     SET data = COALESCE(data, '{}'::jsonb) || COALESCE(p_patch, '{}'::jsonb),
+         updated_at = now()
+   WHERE id = p_room_id;
+END;
+$$;
+
 -- 7. Backfill existing rooms' partyQueue and activityLogs
 INSERT INTO public.jukebox_queue (
   id, room_id, video_id, title, artist, thumbnail,

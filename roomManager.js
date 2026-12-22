@@ -26,7 +26,7 @@ const path = require('path');
 });
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
-const APP_VERSION = '2.16.0';
+const APP_VERSION = '2.16.1';
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '';
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KEY || '';
@@ -1190,6 +1190,48 @@ class RoomManager {
       console.warn(`[Supabase][Room ${room.id}] appendActivity error:`, e.message);
     }
     return entry;
+  }
+
+  async syncPlayer(room, videoId, elapsed, startedAt, duration) {
+    if (!room || !videoId) return;
+    if (!this.hasSupabase()) return;
+    try {
+      await this._supabaseFetch('rpc/jukebox_sync_player', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_room_id: room.id,
+          p_video_id: videoId,
+          p_elapsed: Number(elapsed) || 0,
+          p_started_at: Math.round(startedAt || Date.now()),
+          p_duration: Math.round(duration || 0)
+        })
+      });
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] syncPlayer error:`, e.message);
+    }
+  }
+
+  async patchRoomFields(room, patchObj) {
+    if (!room || !patchObj) return;
+    room.lastLocalMutation = Date.now();
+    // Always save local file for standalone mode
+    try {
+      if (!fs.existsSync(this.roomsDir)) fs.mkdirSync(this.roomsDir, { recursive: true });
+      fs.writeFileSync(path.join(this.roomsDir, `${room.id}.json`), JSON.stringify(room.toJSON(), null, 2));
+    } catch (e) {}
+    if (!this.hasSupabase()) return;
+    try {
+      await this._supabaseFetch('rpc/jukebox_patch_room_data', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_room_id: room.id,
+          p_patch: patchObj
+        })
+      });
+      room.lastRemoteSync = Date.now();
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] patchRoomFields error:`, e.message);
+    }
   }
 
   deleteRoom(id) {
