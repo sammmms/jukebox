@@ -91,7 +91,7 @@ const roomManager = new RoomManager(DATA_DIR);
 // Middleware: Automatic Room Resolution for all /api endpoints
 app.use('/api', async (req, res, next) => {
   try {
-    if (req.path.startsWith('/rooms') || req.path === '/room/leave' || req.path.startsWith('/auth') || req.path === '/version' || req.path.startsWith('/audio/stream')) {
+    if (req.path.startsWith('/rooms') || req.path === '/room/leave' || req.path.startsWith('/auth') || req.path === '/version' || req.path === '/config' || req.path.startsWith('/audio/stream')) {
       return next();
     }
     const rawId = req.headers['x-room-id'] || req.query.room || req.body?.room;
@@ -586,8 +586,14 @@ async function advanceNextTrack(targetRoomOrSkipped = null, skippedByUser = null
       targetRoom.addPlayedHistory(prevSong);
     }
 
-    if (targetRoom.partyQueue.length > 0) {
-      const nextItem = targetRoom.partyQueue.shift();
+    const popResult = await roomManager.popNextTrack(targetRoom, expectedVideoId);
+    if (popResult && popResult.status === 'stale') {
+      console.log(`[advanceNextTrack][Room ${targetRoom.id}] Ignored stale remote advance for ${expectedVideoId}`);
+      return targetRoom.currentSong;
+    }
+
+    if (popResult && popResult.status === 'popped' && popResult.item) {
+      const nextItem = popResult.item;
       let dur = nextItem.songDuration || 0;
       if (!dur) {
         const fallback = AUTOPLAY_FALLBACK_TRACKS.find(t => t.videoId === nextItem.videoId);
@@ -623,7 +629,7 @@ async function advanceNextTrack(targetRoomOrSkipped = null, skippedByUser = null
         addedBy: autoTrack.addedBy || 'Autoplay / YouTube Algorithm',
         startedAt: Date.now()
       };
-      targetRoom.addActivity('System', 'autoplay', `memutar "${autoTrack.title}" (Autoplay)`);
+      await roomManager.appendActivity(targetRoom, 'System', 'autoplay', `memutar "${autoTrack.title}" (Autoplay)`);
     }
 
     targetRoom.playbackTracker.videoId = targetRoom.currentSong.videoId;
@@ -633,10 +639,13 @@ async function advanceNextTrack(targetRoomOrSkipped = null, skippedByUser = null
     targetRoom.playbackTracker.songDuration = targetRoom.currentSong.songDuration;
     targetRoom.playbackTracker.lastUpdated = Date.now();
 
-    await roomManager.persistRoom(targetRoom);
     if (skipped) {
-      targetRoom.addActivity(skipped, 'skip', targetRoom.currentSong.title || 'song');
+      const skippedTitle = (prevSong && prevSong.title && prevSong.title !== 'No song playing')
+        ? prevSong.title
+        : (targetRoom.currentSong.title || 'song');
+      await roomManager.appendActivity(targetRoom, skipped, 'skip', skippedTitle);
     }
+    await roomManager.persistRoom(targetRoom);
     targetRoom.broadcastUpdate(dynamicPublicUrl);
     setTimeout(() => prewarmUpcomingTracks(targetRoom), 500);
 
@@ -782,13 +791,30 @@ function parseLrc(lrcString) {
       const msStr = (match[3] || '0').padEnd(3, '0').slice(0, 3);
       const ms = parseInt(msStr, 10);
       const time = Math.max(0, min * 60 + sec + ms / 1000 + offsetSec);
-      const text = match[4].trim();
-      if (text) {
-        result.push({
-          time,
-          text,
-          pinyin: ''
-        });
+      const rawText = match[4].trim();
+      if (rawText) {
+        // Parse Enhanced LRC word-level timestamps (<mm:ss.xx>) if present
+        const wordTagRegex = /<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>([^<]*)/g;
+        const words = [];
+        let wMatch;
+        while ((wMatch = wordTagRegex.exec(rawText)) !== null) {
+          const wMin = parseInt(wMatch[1], 10);
+          const wSec = parseInt(wMatch[2], 10);
+          const wMs = parseInt((wMatch[3] || '0').padEnd(3, '0').slice(0, 3), 10);
+          const wTime = Math.max(0, wMin * 60 + wSec + wMs / 1000 + offsetSec);
+          const wText = wMatch[4];
+          if (wText) words.push({ time: wTime, text: wText });
+        }
+        const cleanText = rawText.replace(/<\d{1,2}:\d{2}(?:\.\d{1,3})?>/g, '').replace(/\s+/g, ' ').trim();
+        if (cleanText) {
+          const entry = {
+            time,
+            text: cleanText,
+            pinyin: ''
+          };
+          if (words.length > 0) entry.words = words;
+          result.push(entry);
+        }
       }
     }
   }
@@ -1662,7 +1688,7 @@ app.post('/api/room/presence', async (req, res) => {
     return res.status(404).json({ error: 'Room not found' });
   }
   const result = req.room.registerDevicePresence(deviceId, name, email, mode || 'check');
-  await roomManager.persistRoom(req.room);
+  await roomManager.persistRoom(req.room, { safeMergeQueue: true });
   res.json(result);
 });
 
@@ -1688,7 +1714,7 @@ app.post('/api/room/leave', express.text({ type: '*/*' }), async (req, res) => {
   }
   if (targetRoom && deviceId) {
     targetRoom.removeDevice(deviceId);
-    await roomManager.persistRoom(targetRoom);
+    await roomManager.persistRoom(targetRoom, { safeMergeQueue: true });
   }
   res.json({ success: true });
 });
@@ -1700,8 +1726,18 @@ app.get('/api/version', (req, res) => {
     name: 'Party Jukebox',
     playbackEngine: isUsingYtmDesktop() ? 'ytm_desktop' : (IS_VERCEL ? 'youtube' : 'standalone'),
     preferredEngineMode: IS_VERCEL ? 'youtube' : preferredEngineMode,
-    ytmCompanionOnline: isYtmConnected,
-    isVercel: IS_VERCEL
+    ytmCompanionOnline: isYtmConnected
+  });
+});
+
+app.get('/api/config', (req, res) => {
+  const supabaseUrl = process.env.SUPABASE_URL || '';
+  const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KEY || '';
+  res.json({
+    isVercel: IS_VERCEL,
+    supabaseUrl,
+    supabaseAnonKey,
+    realtimeEnabled: Boolean(supabaseUrl && supabaseAnonKey)
   });
 });
 
@@ -1765,9 +1801,9 @@ app.post(['/api/host/claim', '/api/host/takeover/request'], async (req, res) => 
       claimedAt: Date.now(),
       lastHeartbeat: Date.now()
     };
-    await roomManager.persistRoom(room);
     room.knownDJs.add(cleanName);
     room.addActivity(cleanName, 'host_claimed', prevHost && prevHost !== cleanName ? `mengambil alih kursi Host dari ${prevHost}` : 'menjadi Host Party malam ini 👑');
+    await roomManager.persistRoom(room, { safeMergeQueue: true });
     room.broadcastUpdate(dynamicPublicUrl);
     return res.json({ success: true, partyHost: room.getPartyHostInfo(), token: hostToken });
   }
@@ -1825,9 +1861,9 @@ app.post('/api/host/takeover/respond', async (req, res) => {
       claimedAt: Date.now(),
       lastHeartbeat: Date.now()
     };
-    await roomManager.persistRoom(room);
     room.knownDJs.add(reqUser);
     room.addActivity(curHost, 'takeover_approved', `menyetujui pemindahan kursi Host ke ${reqUser} 👑`);
+    await roomManager.persistRoom(room, { safeMergeQueue: true });
     room.broadcastUpdate(dynamicPublicUrl);
     return res.json({ success: true, approved: true, partyHost: room.getPartyHostInfo() });
   } else {
@@ -1863,7 +1899,7 @@ app.post('/api/host/heartbeat', async (req, res) => {
     const now = Date.now();
     if (!room._lastHeartbeatPersist || (now - room._lastHeartbeatPersist > 60000)) {
       room._lastHeartbeatPersist = now;
-      await roomManager.persistRoom(room);
+      await roomManager.persistRoom(room, { safeMergeQueue: true });
     }
     return res.json({ success: true, partyHost: room.getPartyHostInfo() });
   }
@@ -1895,8 +1931,8 @@ app.post('/api/host/release', async (req, res) => {
     const oldHost = room.partyHost.name;
     room.partyHost = { name: null, token: null, claimedAt: null, lastHeartbeat: null };
     room.pendingTakeover = null;
-    await roomManager.persistRoom(room);
     room.addActivity(oldHost, 'host_released', 'melepas kursi Host. Status sekarang VACANT ⚠️');
+    await roomManager.persistRoom(room, { safeMergeQueue: true });
     room.broadcastUpdate(dynamicPublicUrl);
     return res.json({ success: true, partyHost: room.getPartyHostInfo() });
   }
@@ -2060,10 +2096,11 @@ app.post('/api/playlist/queue', async (req, res) => {
     room.currentSong.title === 'No song playing' ||
     (room.currentSong.addedBy === 'Party Jukebox' && (room.currentSong.isPaused || (room.playbackTracker.elapsed || 0) === 0) && room.partyQueue.length === 0)
   );
-  room.partyQueue.push(...newItems);
+  for (const item of newItems) {
+    await roomManager.enqueueItem(room, item);
+  }
+  await roomManager.appendActivity(room, effectiveUser, 'playlist', `menambahkan ${newItems.length} lagu dari playlist "${playlistTitle || 'YouTube'}"`);
   await roomManager.persistRoom(room);
-
-  room.addActivity(effectiveUser, 'playlist', `menambahkan ${newItems.length} lagu dari playlist "${playlistTitle || 'YouTube'}"`);
 
   // If no song currently playing (or still on starter track), immediately start playing first song
   if (isStarterSong) {
@@ -2203,7 +2240,7 @@ app.post('/api/queue', async (req, res) => {
     room.playbackTracker.songDuration = duration;
     room.playbackTracker.lastUpdated = Date.now();
 
-    room.addActivity(songUser, 'add', `memutar "${songTitle}"`);
+    await roomManager.appendActivity(room, songUser, 'add', `memutar "${songTitle}"`);
     await roomManager.persistRoom(room);
     room.broadcastUpdate(dynamicPublicUrl);
 
@@ -2253,8 +2290,8 @@ app.post('/api/queue', async (req, res) => {
     votedUsers: []
   };
 
-  room.partyQueue.push(queueItem);
-  room.addActivity(songUser, 'add', songTitle);
+  await roomManager.enqueueItem(room, queueItem);
+  await roomManager.appendActivity(room, songUser, 'add', songTitle);
   await roomManager.persistRoom(room);
   room.broadcastUpdate(dynamicPublicUrl);
 
@@ -2299,9 +2336,10 @@ app.delete('/api/queue/:index', async (req, res) => {
 
   const room = req.room;
   if (index >= 0 && index < room.partyQueue.length) {
-    const removed = room.partyQueue.splice(index, 1)[0];
+    const removed = room.partyQueue[index];
+    await roomManager.removeQueueItems(room, [removed.id]);
+    await roomManager.appendActivity(room, user, 'remove', title || removed?.title || 'a song');
     await roomManager.persistRoom(room);
-    room.addActivity(user, 'remove', title || removed?.title || 'a song');
     room.broadcastUpdate(dynamicPublicUrl);
     setTimeout(() => prewarmUpcomingTracks(room), 500);
     return res.json({ success: true, removedIndex: index });
@@ -2317,27 +2355,39 @@ app.post('/api/queue/delete-bulk', async (req, res) => {
   const room = req.room;
   const targetQueue = room ? room.partyQueue : partyQueue;
 
+  const removedIds = [];
   if (Array.isArray(indices) && indices.length > 0) {
     const sorted = [...new Set(indices)].map(Number).filter(n => !isNaN(n)).sort((a, b) => b - a);
     for (const idx of sorted) {
       if (idx >= 0 && idx < targetQueue.length) {
-        targetQueue.splice(idx, 1);
+        if (room && targetQueue[idx]?.id) {
+          removedIds.push(targetQueue[idx].id);
+        } else {
+          targetQueue.splice(idx, 1);
+        }
         removedCount++;
       }
     }
   } else if (Array.isArray(videoIds) && videoIds.length > 0) {
     const idSet = new Set(videoIds);
     const initialLen = targetQueue.length;
-    const filtered = targetQueue.filter(item => !idSet.has(item.videoId));
-    removedCount = initialLen - filtered.length;
-    if (room) room.partyQueue = filtered;
-    else partyQueue = filtered;
+    if (room) {
+      for (const item of targetQueue) {
+        if (idSet.has(item.videoId) && item.id) removedIds.push(item.id);
+      }
+      removedCount = removedIds.length;
+    } else {
+      const filtered = targetQueue.filter(item => !idSet.has(item.videoId));
+      removedCount = initialLen - filtered.length;
+      partyQueue = filtered;
+    }
   }
 
   if (removedCount > 0) {
     if (room) {
+      await roomManager.removeQueueItems(room, removedIds);
+      await roomManager.appendActivity(room, user || 'Host', 'remove', `menghapus ${removedCount} lagu sekaligus dari antrean`);
       await roomManager.persistRoom(room);
-      room.addActivity(user || 'Host', 'remove', `menghapus ${removedCount} lagu sekaligus dari antrean`);
       room.broadcastUpdate(dynamicPublicUrl);
       setTimeout(() => prewarmUpcomingTracks(room), 500);
     } else {
@@ -2384,8 +2434,9 @@ app.patch('/api/queue/move', async (req, res) => {
     const [movedItem] = targetQueue.splice(fromIndex, 1);
     targetQueue.splice(toIndex, 0, movedItem);
     if (room) {
+      await roomManager.reorderQueue(room);
+      await roomManager.appendActivity(room, user, 'move', `dragged "${title || movedItem.title || 'song'}" to #${targetPosition || (toIndex + 1)}`);
       await roomManager.persistRoom(room);
-      room.addActivity(user, 'move', `dragged "${title || movedItem.title || 'song'}" to #${targetPosition || (toIndex + 1)}`);
       room.broadcastUpdate(dynamicPublicUrl);
     } else {
       persistPartyQueue();
@@ -2421,6 +2472,16 @@ app.post('/api/upvote', async (req, res) => {
   }
 
   const room = req.room;
+  if (room && roomManager.hasSupabase()) {
+    const rpcRes = await roomManager.toggleUpvote(room, videoId, user);
+    if (!rpcRes || !rpcRes.found) {
+      return res.status(404).json({ error: 'Song not found in queue' });
+    }
+    await roomManager.appendActivity(room, user, rpcRes.hasVoted ? 'upvote' : 'unvote', title || rpcRes.title || 'a song');
+    room.broadcastUpdate(dynamicPublicUrl);
+    return res.json({ success: true, votes: rpcRes.votes, hasVoted: rpcRes.hasVoted });
+  }
+
   let targetQueue = room ? room.partyQueue : partyQueue;
   let item = targetQueue.find(q => q.videoId === videoId);
 
@@ -2496,7 +2557,7 @@ app.post('/api/control/toggle', async (req, res) => {
   if (!room.currentSong.isPaused) {
     room.currentSong.startedAt = now - Math.round((room.playbackTracker.elapsed || 0) * 1000);
   }
-  room.addActivity(user, room.currentSong.isPaused ? 'pause' : 'play', room.currentSong.title);
+  await roomManager.appendActivity(room, user, room.currentSong.isPaused ? 'pause' : 'play', room.currentSong.title);
   await roomManager.persistRoom(room);
   room.broadcastUpdate(dynamicPublicUrl);
   res.json({ success: true, isPaused: room.currentSong.isPaused, elapsed: room.getCalculatedElapsed() });
@@ -2565,16 +2626,16 @@ app.post('/api/control/volume', async (req, res) => {
   const vol = Math.max(0, Math.min(100, Math.round(volume)));
   currentVolume = vol;
   req.room.currentVolume = vol;
-  await roomManager.persistRoom(req.room);
+  const now = Date.now();
+  if (now - lastVolumeActivityLogTime > 3000) {
+    lastVolumeActivityLogTime = now;
+    await roomManager.appendActivity(req.room, user || 'Host', 'volume', `set volume to ${vol}%`);
+  }
+  await roomManager.persistRoom(req.room, { safeMergeQueue: true });
 
   // Immediate ACK to client with updated volume
   res.json({ success: true, volume: vol });
 
-  const now = Date.now();
-  if (now - lastVolumeActivityLogTime > 3000) {
-    lastVolumeActivityLogTime = now;
-    req.room.addActivity(user || 'Host', 'volume', `set volume to ${vol}%`);
-  }
   if (IS_VERCEL) {
     req.room.broadcastUpdate(dynamicPublicUrl);
     return;
@@ -2618,7 +2679,7 @@ app.post('/api/player/sync', async (req, res) => {
     // Throttle remote database persist to at most once every 10s to avoid high write traffic
     if (!room._lastSyncPersist || (Date.now() - room._lastSyncPersist > 10000)) {
       room._lastSyncPersist = Date.now();
-      await roomManager.persistRoom(room);
+      await roomManager.persistRoom(room, { safeMergeQueue: true });
     }
   }
   res.json({ success: true });

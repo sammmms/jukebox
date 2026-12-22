@@ -29,6 +29,7 @@ const IS_VERCEL = Boolean(process.env.VERCEL);
 const APP_VERSION = '2.15.1';
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '';
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KEY || '';
 
 const DEFAULT_STARTER_TRACK = {
   videoId: 'bu7nU9Mhpyo',
@@ -447,6 +448,7 @@ class Room {
       timestamp: Date.now()
     });
     if (this.activityLogs.length > 50) this.activityLogs.pop();
+    return this.activityLogs[0];
   }
 
   addPlayedHistory(song) {
@@ -559,8 +561,10 @@ class Room {
     }
   }
 
-  hydrateFrom(data) {
+  hydrateFrom(data, options = {}) {
     if (!data) return;
+    const force = Boolean(options.force);
+    const bypassConflictGuard = force && IS_VERCEL;
     if (data.name) this.name = data.name;
     if (data.creator) this.creator = data.creator;
     if (data.createdAt) this.createdAt = data.createdAt;
@@ -569,10 +573,10 @@ class Room {
     if (data.playbackMode) this.playbackMode = data.playbackMode;
 
     if (data.currentSong && data.currentSong.videoId) {
-      // Conflict Guard: If this instance advanced or mutated the track locally recently,
-      // do not let stale remote data revert the newly advanced/added song!
-      const isLocalRecentAdvance = (Date.now() - (this.lastAdvanceTime || 0) < 15000);
-      const isLocalRecentMutation = (Date.now() - (this.lastLocalMutation || 0) < 5000);
+      // Conflict Guard: On standalone server or non-forced polls, do not let stale remote data
+      // revert a recently advanced/mutated track. On serverless forced mutations, remote is canonical.
+      const isLocalRecentAdvance = !bypassConflictGuard && (Date.now() - (this.lastAdvanceTime || 0) < 15000);
+      const isLocalRecentMutation = !bypassConflictGuard && (Date.now() - (this.lastLocalMutation || 0) < 5000);
       if ((!isLocalRecentAdvance && !isLocalRecentMutation) || data.currentSong.videoId === this.currentSong?.videoId) {
         this.currentSong = {
           ...data.currentSong,
@@ -597,8 +601,8 @@ class Room {
     }
 
     if (Array.isArray(data.partyQueue)) {
-      const isLocalRecentAdvance = (Date.now() - (this.lastAdvanceTime || 0) < 15000);
-      const isLocalRecentMutation = (Date.now() - (this.lastLocalMutation || 0) < 5000);
+      const isLocalRecentAdvance = !bypassConflictGuard && (Date.now() - (this.lastAdvanceTime || 0) < 15000);
+      const isLocalRecentMutation = !bypassConflictGuard && (Date.now() - (this.lastLocalMutation || 0) < 5000);
       if (!isLocalRecentAdvance && !isLocalRecentMutation) {
         this.partyQueue = data.partyQueue;
       }
@@ -788,29 +792,60 @@ class RoomManager {
       try { await room._persistPromise; } catch (e) {}
     }
 
-    // Attempt remote hydration from Supabase
+    // Attempt remote hydration from Supabase (room metadata + atomic queue + atomic logs)
     if (SUPABASE_URL && SUPABASE_KEY) {
       try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 1800);
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/jukebox_rooms?id=eq.${encodeURIComponent(normalized)}&select=id,name,creator,data,updated_at`, {
-          headers: {
-            'apikey': SUPABASE_KEY,
-            'Authorization': `Bearer ${SUPABASE_KEY}`
-          },
-          signal: controller.signal
-        });
-        clearTimeout(timeout);
+        const encId = encodeURIComponent(normalized);
+        const [roomRes, queueRes, logsRes] = await Promise.all([
+          this._supabaseFetch(`jukebox_rooms?id=eq.${encId}&select=id,name,creator,data,updated_at`),
+          this._supabaseFetch(`jukebox_queue?room_id=eq.${encId}&select=id,video_id,title,artist,thumbnail,song_duration,added_by,added_at,upvotes,voted_users,position&order=upvotes.desc,position.asc,added_at.asc`),
+          this._supabaseFetch(`jukebox_logs?room_id=eq.${encId}&select=id,user_name,action,details,timestamp&order=timestamp.desc&limit=50`)
+        ]);
 
-        if (res.ok) {
-          const rows = await res.json();
+        if (roomRes && roomRes.ok) {
+          const rows = await roomRes.json();
           if (Array.isArray(rows) && rows.length > 0 && rows[0].data) {
             const row = rows[0];
+            const hydratedData = { ...row.data };
+
+            if (queueRes && queueRes.ok) {
+              const qRows = await queueRes.json();
+              if (Array.isArray(qRows)) {
+                hydratedData.partyQueue = qRows.map(q => ({
+                  id: q.id,
+                  videoId: q.video_id,
+                  title: q.title,
+                  artist: q.artist || '',
+                  thumbnail: q.thumbnail || '',
+                  songDuration: q.song_duration || 0,
+                  addedBy: q.added_by || 'Host',
+                  addedAt: Number(q.added_at) || Date.now(),
+                  upvotes: q.upvotes || 0,
+                  votedUsers: Array.isArray(q.voted_users) ? q.voted_users : []
+                }));
+              }
+            }
+
+            if (logsRes && logsRes.ok) {
+              const lRows = await logsRes.json();
+              if (Array.isArray(lRows) && lRows.length > 0) {
+                hydratedData.activityLogs = lRows.map(l => ({
+                  id: l.id,
+                  user: l.user_name,
+                  dj: l.user_name,
+                  action: l.action,
+                  type: l.action,
+                  details: l.details || '',
+                  timestamp: Number(l.timestamp) || Date.now()
+                }));
+              }
+            }
+
             if (room) {
-              room.hydrateFrom(row.data);
+              room.hydrateFrom(hydratedData, { force: forceSync });
             } else {
               room = new Room({
-                ...row.data,
+                ...hydratedData,
                 id: normalized,
                 name: row.name || name || `Party ${normalized}`,
                 creator: row.creator || creator
@@ -896,8 +931,9 @@ class RoomManager {
     return list;
   }
 
-  persistRoom(room) {
+  persistRoom(room, options = {}) {
     if (!room) return Promise.resolve();
+    const safeMergeQueue = Boolean(options.safeMergeQueue);
     room.lastLocalMutation = Date.now();
 
     // 1. Local disk write
@@ -914,12 +950,54 @@ class RoomManager {
     // 2. Cloud Supabase sync (serialized per room so concurrent writes never interleave out of order)
     if (SUPABASE_URL && SUPABASE_KEY) {
       const prevPersist = room._persistPromise || Promise.resolve();
-      const nextPersist = prevPersist.catch(() => {}).then(() => {
+      const nextPersist = prevPersist.catch(() => {}).then(async () => {
+        const snapshot = room.toJSON();
+        // For non-queue routine persists on serverless (sync, heartbeat, presence, volume),
+        // merge the latest remote queue & activityLogs so concurrent guest queue additions are never overwritten.
+        if (safeMergeQueue && IS_VERCEL) {
+          try {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 1500);
+            const res = await fetch(`${SUPABASE_URL}/rest/v1/jukebox_rooms?id=eq.${encodeURIComponent(room.id)}&select=data`, {
+              headers: {
+                'apikey': SUPABASE_KEY,
+                'Authorization': `Bearer ${SUPABASE_KEY}`
+              },
+              signal: controller.signal
+            });
+            clearTimeout(timeout);
+            if (res.ok) {
+              const rows = await res.json();
+              const remote = Array.isArray(rows) && rows[0] && rows[0].data;
+              if (remote) {
+                if (Array.isArray(remote.partyQueue)) {
+                  snapshot.partyQueue = remote.partyQueue;
+                  room.partyQueue = remote.partyQueue;
+                }
+                if (Array.isArray(remote.playedHistory) && remote.playedHistory.length >= (snapshot.playedHistory?.length || 0)) {
+                  snapshot.playedHistory = remote.playedHistory;
+                }
+                if (Array.isArray(remote.activityLogs)) {
+                  const byId = new Map();
+                  for (const item of [...(snapshot.activityLogs || []), ...remote.activityLogs]) {
+                    if (item && item.id && !byId.has(item.id)) byId.set(item.id, item);
+                  }
+                  const merged = Array.from(byId.values())
+                    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+                    .slice(0, 50);
+                  snapshot.activityLogs = merged;
+                  room.activityLogs = merged;
+                }
+              }
+            }
+          } catch (e) {}
+        }
+
         const payload = JSON.stringify({
           id: room.id,
           name: room.name,
           creator: room.creator,
-          data: room.toJSON(),
+          data: snapshot,
           updated_at: new Date().toISOString()
         });
         return fetch(`${SUPABASE_URL}/rest/v1/jukebox_rooms`, {
@@ -945,6 +1023,173 @@ class RoomManager {
       return nextPersist;
     }
     return Promise.resolve();
+  }
+
+  hasSupabase() {
+    return Boolean(SUPABASE_URL && SUPABASE_KEY);
+  }
+
+  async _supabaseFetch(endpoint, options = {}, timeoutMs = 2000) {
+    if (!this.hasSupabase()) return null;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(`${SUPABASE_URL}/rest/v1/${endpoint}`, {
+        ...options,
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+          ...(options.headers || {})
+        },
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async enqueueItem(room, item) {
+    if (!room || !item) return item;
+    room.partyQueue.push(item);
+    room.lastLocalMutation = Date.now();
+    if (!this.hasSupabase()) return item;
+    try {
+      await this._supabaseFetch('rpc/jukebox_enqueue_item', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_id: item.id,
+          p_room_id: room.id,
+          p_video_id: item.videoId,
+          p_title: item.title,
+          p_artist: item.artist || '',
+          p_thumbnail: item.thumbnail || '',
+          p_song_duration: Math.round(item.songDuration || 0),
+          p_added_by: item.addedBy || 'Host',
+          p_added_at: item.addedAt || Date.now()
+        })
+      });
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] enqueueItem error:`, e.message);
+    }
+    return item;
+  }
+
+  async popNextTrack(room, expectedVideoId = null) {
+    if (!room) return { status: 'empty' };
+    if (!this.hasSupabase()) {
+      if (room.partyQueue.length === 0) return { status: 'empty' };
+      return { status: 'popped', item: room.partyQueue.shift() };
+    }
+    try {
+      const res = await this._supabaseFetch('rpc/jukebox_pop_next_track', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_room_id: room.id,
+          p_expected_video_id: expectedVideoId || null
+        })
+      });
+      if (res && res.ok) {
+        const result = await res.json();
+        if (result && result.status === 'popped' && result.item) {
+          room.partyQueue = room.partyQueue.filter(q => q.id !== result.item.id);
+        }
+        return result || { status: 'empty' };
+      }
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] popNextTrack error:`, e.message);
+    }
+    if (room.partyQueue.length === 0) return { status: 'empty' };
+    return { status: 'popped', item: room.partyQueue.shift() };
+  }
+
+  async removeQueueItems(room, itemIds) {
+    if (!room || !Array.isArray(itemIds) || itemIds.length === 0) return;
+    const idSet = new Set(itemIds);
+    room.partyQueue = room.partyQueue.filter(q => !idSet.has(q.id));
+    room.lastLocalMutation = Date.now();
+    if (!this.hasSupabase()) return;
+    try {
+      const inList = itemIds.map(id => `"${String(id).replace(/"/g, '')}"`).join(',');
+      await this._supabaseFetch(`jukebox_queue?room_id=eq.${encodeURIComponent(room.id)}&id=in.(${encodeURIComponent(inList)})`, {
+        method: 'DELETE'
+      });
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] removeQueueItems error:`, e.message);
+    }
+  }
+
+  async reorderQueue(room) {
+    if (!room || !this.hasSupabase()) return;
+    try {
+      await this._supabaseFetch('rpc/jukebox_reorder_queue', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_room_id: room.id,
+          p_ordered_ids: room.partyQueue.map(q => q.id)
+        })
+      });
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] reorderQueue error:`, e.message);
+    }
+  }
+
+  async toggleUpvote(room, videoId, user) {
+    if (!room || !this.hasSupabase()) return null;
+    try {
+      const res = await this._supabaseFetch('rpc/jukebox_toggle_upvote', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_room_id: room.id,
+          p_video_id: videoId,
+          p_user: user
+        })
+      });
+      if (res && res.ok) {
+        const result = await res.json();
+        if (result && result.found) {
+          const item = room.partyQueue.find(q => q.videoId === videoId);
+          if (item) {
+            item.upvotes = result.votes;
+            if (!Array.isArray(item.votedUsers)) item.votedUsers = [];
+            if (result.hasVoted && !item.votedUsers.includes(user)) {
+              item.votedUsers.push(user);
+            } else if (!result.hasVoted) {
+              item.votedUsers = item.votedUsers.filter(u => u !== user);
+            }
+            room.partyQueue.sort((a, b) => (b.upvotes || 0) - (a.upvotes || 0));
+            room.lastLocalMutation = Date.now();
+          }
+        }
+        return result;
+      }
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] toggleUpvote error:`, e.message);
+    }
+    return null;
+  }
+
+  async appendActivity(room, dj, type, details) {
+    if (!room) return null;
+    const entry = room.addActivity(dj, type, details);
+    if (!entry || !this.hasSupabase()) return entry;
+    try {
+      await this._supabaseFetch('jukebox_logs', {
+        method: 'POST',
+        headers: { 'Prefer': 'resolution=ignore-duplicates' },
+        body: JSON.stringify({
+          id: entry.id,
+          room_id: room.id,
+          user_name: entry.user,
+          action: entry.action,
+          details: entry.details || '',
+          timestamp: entry.timestamp
+        })
+      });
+    } catch (e) {
+      console.warn(`[Supabase][Room ${room.id}] appendActivity error:`, e.message);
+    }
+    return entry;
   }
 
   deleteRoom(id) {

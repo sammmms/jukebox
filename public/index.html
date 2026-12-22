@@ -25,6 +25,7 @@
   <link rel="apple-touch-icon" href="/favicon.png">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="/vendor/lucide.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script>
     tailwind.config = {
       darkMode: 'class',
@@ -4794,6 +4795,9 @@
             if (durationEl) durationEl.textContent = formatTime(songDuration);
           }
           renderTimeline(currentElapsed);
+          if (isDeviceSpeakerActive() && isHostSpeakerActive && isMeHost() && currentLoadedVideoId) {
+            checkSponsorBlockSkip(playerTime, currentLoadedVideoId);
+          }
           if (currentLyrics && currentLyrics.isSynced && currentLyrics.lines && currentLyrics.lines.length > 0) {
             updateLyricsHighlight();
           }
@@ -6450,6 +6454,58 @@
     }
 
     // Format Seconds to mm:ss
+    // SponsorBlock (inspired by ytm-rs): auto-skip non-music MV segments (music_offtopic)
+    const sponsorBlockCache = new Map();
+    const sponsorBlockSkippedKeys = new Set();
+    let lastSponsorBlockVideoId = '';
+
+    async function fetchSponsorBlockSegments(videoId) {
+      if (!videoId || sponsorBlockCache.has(videoId)) return sponsorBlockCache.get(videoId) || [];
+      sponsorBlockCache.set(videoId, []);
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1800);
+        const url = `https://sponsor.ajay.app/api/skipSegments?videoID=${encodeURIComponent(videoId)}&categories=${encodeURIComponent(JSON.stringify(['music_offtopic']))}`;
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        if (!res.ok) return [];
+        const data = await res.json();
+        if (Array.isArray(data)) {
+          const segments = data
+            .filter(s => Array.isArray(s.segment) && s.segment.length === 2 && s.segment[1] > s.segment[0] + 1)
+            .map(s => ({ start: Number(s.segment[0]), end: Number(s.segment[1]), uuid: s.UUID || `${s.segment[0]}-${s.segment[1]}` }));
+          sponsorBlockCache.set(videoId, segments);
+          return segments;
+        }
+      } catch (e) {}
+      return [];
+    }
+
+    function checkSponsorBlockSkip(playerTime, videoId) {
+      if (!videoId || typeof playerTime !== 'number' || playerTime < 0) return;
+      if (localStorage.getItem('jukebox_sponsorblock') === 'false') return;
+      if (lastSponsorBlockVideoId !== videoId) {
+        lastSponsorBlockVideoId = videoId;
+        sponsorBlockSkippedKeys.clear();
+        fetchSponsorBlockSegments(videoId);
+        return;
+      }
+      const segments = sponsorBlockCache.get(videoId);
+      if (!segments || segments.length === 0) return;
+      for (const seg of segments) {
+        const key = `${videoId}:${seg.uuid}`;
+        if (!sponsorBlockSkippedKeys.has(key) && playerTime >= seg.start && playerTime < seg.end - 0.8) {
+          sponsorBlockSkippedKeys.add(key);
+          if (ytPlayer && typeof ytPlayer.seekTo === 'function') {
+            ytPlayer.seekTo(seg.end, true);
+            currentElapsed = seg.end;
+            showToast('⏭️ Melewati bagian non-musik MV (SponsorBlock)', 2500);
+          }
+          break;
+        }
+      }
+    }
+
     function formatTime(sec) {
       if (!sec || isNaN(sec) || sec < 0) return '0:00';
       const m = Math.floor(sec / 60);
@@ -6888,6 +6944,9 @@
             if (timeDur) timeDur.textContent = formatTime(songDuration);
           }
           renderTimeline(currentElapsed);
+          if (isDeviceSpeakerActive() && isHostSpeakerActive && isMeHost() && currentLoadedVideoId) {
+            checkSponsorBlockSkip(playerTime, currentLoadedVideoId);
+          }
           if (currentLyrics && currentLyrics.isSynced && currentLyrics.lines && currentLyrics.lines.length > 0) {
             updateLyricsHighlight();
           }
@@ -6936,6 +6995,9 @@
             document.getElementById('time-duration').textContent = formatTime(songDuration);
           }
           renderTimeline(currentElapsed);
+          if (isDeviceSpeakerActive() && isHostSpeakerActive && isMeHost() && currentLoadedVideoId) {
+            checkSponsorBlockSkip(playerTime, currentLoadedVideoId);
+          }
           if (currentLyrics && currentLyrics.isSynced && currentLyrics.lines && currentLyrics.lines.length > 0) {
             updateLyricsHighlight();
           }
@@ -8933,17 +8995,48 @@
       }
     }
 
-    // Real-Time Events (Server-Sent Events with Active Reconnection & Cloudflare Resiliency)
+    // Real-Time Events (Supabase Realtime on Vercel, SSE on local host)
     let lastSSEMessageTime = Date.now();
     let sseReconnectTimer = null;
     let sseFallbackPollInterval = null;
+    let runtimeConfigCache = null;
+    let supabaseClient = null;
+    let supabaseChannel = null;
+    let realtimeConnected = false;
+    let realtimeDebounceTimer = null;
 
-    function setupSSE() {
+    async function getRuntimeConfig() {
+      if (runtimeConfigCache) return runtimeConfigCache;
+      try {
+        const res = await fetch('/api/config');
+        if (res.ok) {
+          runtimeConfigCache = await res.json();
+          return runtimeConfigCache;
+        }
+      } catch (e) {}
+      return { isVercel: false, realtimeEnabled: false };
+    }
+
+    function triggerRealtimeRefresh() {
+      lastSSEMessageTime = Date.now();
+      if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
+      realtimeDebounceTimer = setTimeout(() => {
+        realtimeDebounceTimer = null;
+        fetchStatus();
+      }, 120);
+    }
+
+    async function setupSSE() {
       if (!currentRoomId) {
         if (sseSource) {
           try { sseSource.close(); } catch (e) {}
           sseSource = null;
         }
+        if (supabaseChannel && supabaseClient) {
+          try { supabaseClient.removeChannel(supabaseChannel); } catch (e) {}
+          supabaseChannel = null;
+        }
+        realtimeConnected = false;
         stopPresenceHeartbeat();
         return;
       }
@@ -8951,12 +9044,58 @@
         try { sseSource.close(); } catch (e) {}
         sseSource = null;
       }
+      if (supabaseChannel && supabaseClient) {
+        try { supabaseClient.removeChannel(supabaseChannel); } catch (e) {}
+        supabaseChannel = null;
+      }
+      realtimeConnected = false;
       if (sseReconnectTimer) {
         clearTimeout(sseReconnectTimer);
         sseReconnectTimer = null;
       }
 
       startPresenceHeartbeat();
+      const cfg = await getRuntimeConfig();
+
+      if (cfg.isVercel && cfg.realtimeEnabled && window.supabase && typeof window.supabase.createClient === 'function') {
+        try {
+          if (!supabaseClient) {
+            supabaseClient = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
+              realtime: { params: { eventsPerSecond: 10 } }
+            });
+          }
+          const roomFilter = String(currentRoomId).trim().toUpperCase();
+          supabaseChannel = supabaseClient
+            .channel(`jukebox-room-${roomFilter}-${Date.now()}`)
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'jukebox_rooms', filter: `id=eq.${roomFilter}` }, triggerRealtimeRefresh)
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'jukebox_queue', filter: `room_id=eq.${roomFilter}` }, triggerRealtimeRefresh)
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'jukebox_logs', filter: `room_id=eq.${roomFilter}` }, triggerRealtimeRefresh)
+            .subscribe((status) => {
+              if (status === 'SUBSCRIBED') {
+                realtimeConnected = true;
+                lastSSEMessageTime = Date.now();
+                consecutiveFetchErrors = 0;
+                const connDot = document.getElementById('connection-dot');
+                const connText = document.getElementById('connection-text');
+                if (connDot) connDot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
+                if (connText) connText.innerHTML = '<span class="text-emerald-600 dark:text-emerald-400 font-bold">Realtime Terhubung</span>';
+                if (sseFallbackPollInterval) {
+                  clearInterval(sseFallbackPollInterval);
+                  sseFallbackPollInterval = null;
+                }
+              } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                realtimeConnected = false;
+                if (!sseFallbackPollInterval) {
+                  sseFallbackPollInterval = setInterval(fetchStatus, 3500);
+                }
+              }
+            });
+          return;
+        } catch (err) {
+          console.warn('Supabase Realtime init failed, falling back to SSE:', err);
+        }
+      }
+
       sseSource = new EventSource('/api/events?room=' + encodeURIComponent(currentRoomId));
 
       sseSource.onopen = function() {
@@ -9007,7 +9146,7 @@
 
     // Active Health Watchdog: Detect silent socket drops through Cloudflare/NAT (every 10s)
     setInterval(() => {
-      if (!currentRoomId) return;
+      if (!currentRoomId || realtimeConnected) return;
       const silenceDuration = Date.now() - lastSSEMessageTime;
       // If no ping/message received in 45s (3-4 pings lost), or sseSource is closed:
       if (silenceDuration > 45000 || !sseSource || sseSource.readyState === 2) {
@@ -9016,9 +9155,10 @@
       }
     }, 10000);
 
-    // Continuous background sync interval (guarantees timeline and queue sync even if SSE reconnects)
+    // Continuous background sync interval (gentle 15s when Realtime is active, 4s otherwise)
     setInterval(() => {
       if (!currentRoomId) return;
+      if (realtimeConnected && (Date.now() - lastSSEMessageTime < 15000)) return;
       fetchStatus();
     }, 4000);
 
@@ -9219,17 +9359,24 @@
 
         const pinyinClass = isPinyinVisible ? '' : 'hidden';
 
+        const renderLineText = (line, idx, prefix) => {
+          if (Array.isArray(line.words) && line.words.length > 0) {
+            return line.words.map((w, wIdx) => `<span id="${prefix}-w-${idx}-${wIdx}" class="lyric-word transition-colors duration-150 opacity-70">${escapeHtml(w.text)}</span>`).join('');
+          }
+          return escapeHtml(line.text);
+        };
+
         const linesHtmlModal = lyrics.lines.map((line, idx) => `
           <div id="lyric-line-${idx}" class="lyric-line transition-all duration-300 py-1.5 px-3 rounded-xl text-slate-400 dark:text-gray-500 font-semibold text-sm">
             ${line.pinyin ? `<div class="pinyin-line text-[11px] font-mono tracking-wide text-pink-500/90 dark:text-pink-400/90 mb-0.5 select-none ${pinyinClass}">${escapeHtml(line.pinyin)}</div>` : ''}
-            <div class="main-lyric-text">${escapeHtml(line.text)}</div>
+            <div class="main-lyric-text">${renderLineText(line, idx, 'modal')}</div>
           </div>
         `).join('');
 
         const linesHtmlDesk = lyrics.lines.map((line, idx) => `
           <div id="desk-lyric-line-${idx}" class="desk-lyric-line transition-all duration-300 py-1 px-2.5 rounded-lg text-slate-400 dark:text-gray-500 font-semibold text-xs">
             ${line.pinyin ? `<div class="pinyin-line text-[10px] font-mono tracking-wide text-pink-500/90 dark:text-pink-400/90 mb-0.5 select-none ${pinyinClass}">${escapeHtml(line.pinyin)}</div>` : ''}
-            <div class="main-lyric-text">${escapeHtml(line.text)}</div>
+            <div class="main-lyric-text">${renderLineText(line, idx, 'desk')}</div>
           </div>
         `).join('');
 
@@ -9335,6 +9482,21 @@
               }
             }
           } catch (e) {}
+        }
+      }
+
+      // Word-by-word highlight for Enhanced LRC lines
+      if (activeIdx >= 0 && Array.isArray(currentLyrics.lines[activeIdx]?.words)) {
+        const words = currentLyrics.lines[activeIdx].words;
+        for (let wIdx = 0; wIdx < words.length; wIdx++) {
+          const isSung = effectiveTime >= words[wIdx].time;
+          for (const prefix of ['modal', 'desk']) {
+            const el = document.getElementById(`${prefix}-w-${activeIdx}-${wIdx}`);
+            if (el) {
+              el.classList.toggle('opacity-100', isSung);
+              el.classList.toggle('opacity-55', !isSung);
+            }
+          }
         }
       }
     }
@@ -9681,7 +9843,7 @@
       get isPlaying() { return isPlaying; },
       get partyHost() { return currentPartyHost; },
       get isHost() { return isMeHost(); },
-      get isOnline() { return Boolean(sseSource && sseSource.readyState === EventSource.OPEN); }
+      get isOnline() { return Boolean(realtimeConnected || (sseSource && sseSource.readyState === EventSource.OPEN)); }
     };
   </script>
 </body>
